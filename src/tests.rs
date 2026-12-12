@@ -22,6 +22,7 @@ use crate::rollout::reconcile_rollout_metadata_from_sqlite_with_progress;
 use crate::service::ServiceManager;
 use crate::state_db::inspect_sqlite_distribution;
 use crate::state_db::reconcile_sqlite_in_place;
+use crate::state_db::reconcile_sqlite_in_place_excluding;
 use crate::state_db::reconcile_sqlite_with_backup;
 use crate::stores::StoreFilter;
 use crate::stores::StoreKind;
@@ -34,6 +35,7 @@ use crate::sync::StoreReconcileResult;
 use crate::sync::collect_status;
 use crate::sync::reconcile_all_stores;
 use crate::sync::reconcile_all_stores_with_backup;
+use crate::sync::reconcile_all_stores_with_known_blocked;
 use crate::watch::WATCH_FULL_ROLLOUT_POLL_INTERVALS;
 use crate::watch::full_watch_rollout_scope;
 use crate::watch::periodic_watch_rollout_scope;
@@ -45,6 +47,7 @@ use clap::error::ErrorKind;
 use filetime::FileTime;
 use filetime::set_file_times;
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -249,6 +252,10 @@ fn resolves_codex_home_from_cli_then_env_then_home() -> Result<()> {
         crate::resolve_codex_home_from_env(None, None, Some(PathBuf::from("/home")))?,
         PathBuf::from("/home/.codex")
     );
+    // No CLI flag, no CODEX_HOME, and no resolvable home dir -> error, never a
+    // cwd-relative `.codex` (matches Codex's find_codex_home).
+    let err = crate::resolve_codex_home_from_env(None, None, None).unwrap_err();
+    assert!(err.to_string().contains("home directory"));
     let invalid_env_path = env_dir.path().join("not-a-directory");
     fs::write(&invalid_env_path, "not a directory")?;
     let err = crate::resolve_codex_home_from_env(
@@ -266,62 +273,16 @@ fn resolves_codex_home_from_cli_then_env_then_home() -> Result<()> {
 }
 
 #[test]
-fn home_base_prefers_userprofile_on_windows() -> Result<()> {
-    // Windows: USERPROFILE wins and HOME is ignored even when both are set —
-    // this is the reported regression (HOME hijacked to %APPDATA%\<app>).
-    assert_eq!(
-        crate::home_base_from_env(
-            Some(PathBuf::from(r"C:\Users\alice")),
-            Some(PathBuf::from(r"C:\Users\alice\AppData\Roaming\SPB_16.6")),
-            true,
-        ),
-        Some(PathBuf::from(r"C:\Users\alice")),
-    );
-    // Windows: fall back to HOME when USERPROFILE is missing or empty.
-    assert_eq!(
-        crate::home_base_from_env(None, Some(PathBuf::from(r"C:\home")), true),
-        Some(PathBuf::from(r"C:\home")),
-    );
-    assert_eq!(
-        crate::home_base_from_env(Some(PathBuf::new()), Some(PathBuf::from(r"C:\home")), true),
-        Some(PathBuf::from(r"C:\home")),
-    );
-    // Windows: nothing usable -> None (caller then defaults to ".").
-    assert_eq!(crate::home_base_from_env(None, None, true), None);
-    assert_eq!(
-        crate::home_base_from_env(Some(PathBuf::new()), None, true),
-        None,
-    );
-
-    // Non-Windows: HOME is authoritative and USERPROFILE is ignored.
-    assert_eq!(
-        crate::home_base_from_env(
-            Some(PathBuf::from("/should/ignore")),
-            Some(PathBuf::from("/home/alice")),
-            false,
-        ),
-        Some(PathBuf::from("/home/alice")),
-    );
-    assert_eq!(
-        crate::home_base_from_env(Some(PathBuf::from("/should/ignore")), None, false),
-        None,
-    );
-
-    // End-to-end: with HOME hijacked but USERPROFILE intact, the default Codex
-    // home still resolves under the real user profile, not the app dir.
-    assert_eq!(
-        crate::resolve_codex_home_from_env(
-            None,
-            None,
-            crate::home_base_from_env(
-                Some(PathBuf::from(r"C:\Users\alice")),
-                Some(PathBuf::from(r"C:\Users\alice\AppData\Roaming\SPB_16.6")),
-                true,
-            ),
-        )?,
-        PathBuf::from(r"C:\Users\alice").join(".codex"),
-    );
-    Ok(())
+fn default_home_base_uses_dirs_home_dir() {
+    // Codex resolves CODEX_HOME's default via dirs::home_dir() — the Known
+    // Folder API on Windows, $HOME elsewhere — never the raw HOME/USERPROFILE
+    // env vars. threadripper feeds the same source as the home base, so the
+    // default resolves to <home>/.codex, exactly the join Codex performs.
+    if let Some(home) = dirs::home_dir() {
+        let resolved = crate::resolve_codex_home_from_env(None, None, Some(home.clone()))
+            .expect("default home base");
+        assert_eq!(resolved, home.join(".codex"));
+    }
 }
 
 #[test]
@@ -1583,7 +1544,7 @@ fn durable_sync_patches_shorter_provider_in_place() -> Result<()> {
     fs::write(
         &rollout_path,
         concat!(
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"openai\"}}      \n",
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"openai\",\"history_mode\":\"paginated\"}}      \n",
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi\"}}\n",
         ),
     )?;
@@ -1664,6 +1625,208 @@ fn durable_sync_skips_longer_provider_without_padding() -> Result<()> {
     assert_eq!(summary.changed_files, 0);
     assert_eq!(summary.skipped_files, 1);
     assert!(fs::read_to_string(&rollout_path)?.contains("\"model_provider\":\"vm\""));
+    Ok(())
+}
+
+#[test]
+fn durable_sync_rewrites_cold_longer_provider_with_padding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let codex_home = dir.path();
+    let sqlite_path = codex_home.join("state_5.sqlite");
+    let rollout_path = codex_home.join("sessions/2026/05/07/rollout-cold-no-padding.jsonl");
+    fs::create_dir_all(rollout_path.parent().unwrap())?;
+    fs::write(
+        &rollout_path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"vm\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi\"}}\n",
+        ),
+    )?;
+    let original_mtime = FileTime::from_unix_time(1_700_000_200, 0);
+    set_file_times(&rollout_path, original_mtime, original_mtime)?;
+    let before_len = fs::metadata(&rollout_path)?.len();
+    seed_sqlite(&sqlite_path)?;
+    let connection = Connection::open(&sqlite_path)?;
+    connection.execute(
+        "UPDATE threads SET rollout_path = ?1, model_provider = 'vm' WHERE id = '1'",
+        [rollout_path.display().to_string()],
+    )?;
+    drop(connection);
+
+    let journal_path = codex_home.join("backups/rollouts.rewrite.jsonl");
+    let summary = reconcile_rollout_metadata_from_sqlite_with_progress(
+        &sqlite_path,
+        codex_home,
+        "openai",
+        RolloutScope::AllRows,
+        Some(journal_path.as_path()),
+        DEFAULT_BUCKET_PADDING_BYTES,
+        None,
+    )?;
+
+    assert_rollout_times(&rollout_path, original_mtime)?;
+    let after_len = fs::metadata(&rollout_path)?.len();
+    let rewritten = fs::read_to_string(&rollout_path)?;
+    let journal = fs::read_to_string(&journal_path)?;
+    assert_eq!(summary.checked_files, 1);
+    assert_eq!(summary.changed_files, 1);
+    assert_eq!(summary.prepared_files, 1);
+    assert_eq!(summary.skipped_files, 0);
+    assert!(after_len > before_len);
+    assert!(
+        rewritten
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\"model_provider\":\"openai\"")
+    );
+    assert!(rewritten.contains("\"message\":\"hi\""));
+    assert!(journal.contains("\"mode\":\"rewrite\""));
+    Ok(())
+}
+
+#[test]
+fn paginated_growth_blocks_only_matching_rollout_and_sqlite_row() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let codex_home = dir.path();
+    isolate_process_sqlite_home(codex_home)?;
+    let sqlite_path = codex_home.join("state_5.sqlite");
+    let rollout_path = codex_home.join("sessions/2026/07/21/rollout-paginated.jsonl");
+    let legacy_rollout_path = codex_home.join("sessions/2026/07/21/rollout-legacy.jsonl");
+    fs::create_dir_all(rollout_path.parent().unwrap())?;
+    fs::write(
+        &rollout_path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"vm\",\"history_mode\":\"paginated\"}}\n",
+            "{\"timestamp\":\"2026-07-21T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi\"},\"ordinal\":0}\n",
+        ),
+    )?;
+    fs::write(
+        &legacy_rollout_path,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"2\",\"model_provider\":\"vm\",\"history_mode\":\"legacy\"}}        \n",
+    )?;
+    let original = fs::read(&rollout_path)?;
+    let original_mtime = FileTime::from_unix_time(1_700_000_300, 0);
+    set_file_times(&rollout_path, original_mtime, original_mtime)?;
+
+    seed_sqlite(&sqlite_path)?;
+    let connection = Connection::open(&sqlite_path)?;
+    connection.execute(
+        "UPDATE threads SET model_provider = 'openai', rollout_path = ''",
+        [],
+    )?;
+    connection.execute(
+        "UPDATE threads SET rollout_path = ?1, model_provider = 'vm' WHERE id = '1'",
+        [rollout_path.display().to_string()],
+    )?;
+    connection.execute(
+        "UPDATE threads SET rollout_path = ?1, model_provider = 'vm' WHERE id = '2'",
+        [legacy_rollout_path.display().to_string()],
+    )?;
+    drop(connection);
+
+    let summary = reconcile_all_stores(
+        codex_home,
+        Some("openai"),
+        None,
+        RolloutScope::AllRows,
+        Duration::ZERO,
+        StoreFilter::All,
+        None,
+    )?;
+
+    assert_eq!(summary.status(), ReconcileStatus::Partial);
+    assert_eq!(summary.changed_rollouts, 1);
+    assert_eq!(summary.skipped_rollouts, 1);
+    assert_eq!(summary.blocked_rollouts, 1);
+    assert_eq!(summary.total_changed_rows(), 1);
+    assert_eq!(fs::read(&rollout_path)?, original);
+    let metadata = fs::metadata(&rollout_path)?;
+    let actual_mtime = FileTime::from_last_modification_time(&metadata);
+    assert_eq!(actual_mtime.unix_seconds(), original_mtime.unix_seconds());
+    let connection = Connection::open(&sqlite_path)?;
+    let blocked_provider: String = connection.query_row(
+        "SELECT model_provider FROM threads WHERE id = '1'",
+        [],
+        |row| row.get(0),
+    )?;
+    let updated_provider: String = connection.query_row(
+        "SELECT model_provider FROM threads WHERE id = '2'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(blocked_provider, "vm");
+    assert_eq!(updated_provider, "openai");
+    assert!(fs::read_to_string(&legacy_rollout_path)?.contains("\"model_provider\":\"openai\""));
+
+    let known_blocked_thread_ids = summary.blocked_thread_ids.clone();
+    fs::write(
+        &rollout_path,
+        "cached blocked rollout must not be reparsed\n",
+    )?;
+    let cached_summary = reconcile_all_stores_with_known_blocked(
+        codex_home,
+        Some("openai"),
+        None,
+        RolloutScope::MismatchedRows,
+        Duration::ZERO,
+        StoreFilter::All,
+        None,
+        &known_blocked_thread_ids,
+    )?;
+    assert_eq!(cached_summary.status(), ReconcileStatus::Partial);
+    assert_eq!(cached_summary.changed_rollouts, 0);
+    assert_eq!(cached_summary.blocked_thread_ids, known_blocked_thread_ids);
+    assert_eq!(cached_summary.total_changed_rows(), 0);
+    Ok(())
+}
+
+#[test]
+fn sqlite_exclusions_scale_past_the_variable_limit() -> Result<()> {
+    const BLOCKED_ROWS: usize = 32_767;
+
+    let dir = tempfile::tempdir()?;
+    let sqlite_path = dir.path().join("state_5.sqlite");
+    let mut connection = Connection::open(&sqlite_path)?;
+    connection.execute_batch(
+        "CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            model_provider TEXT NOT NULL
+        );",
+    )?;
+    let transaction = connection.transaction()?;
+    let mut blocked_thread_ids = HashSet::with_capacity(BLOCKED_ROWS);
+    {
+        let mut insert =
+            transaction.prepare("INSERT INTO threads (id, model_provider) VALUES (?1, 'vm')")?;
+        for index in 0..BLOCKED_ROWS {
+            let thread_id = format!("blocked-{index}");
+            insert.execute([thread_id.as_str()])?;
+            blocked_thread_ids.insert(thread_id);
+        }
+        insert.execute(["allowed"])?;
+    }
+    transaction.commit()?;
+    drop(connection);
+
+    let (changed_rows, total_rows) =
+        reconcile_sqlite_in_place_excluding(&sqlite_path, "openai", &blocked_thread_ids)?;
+
+    assert_eq!(changed_rows, 1);
+    assert_eq!(total_rows, BLOCKED_ROWS as u64 + 1);
+    let connection = Connection::open(&sqlite_path)?;
+    let blocked_openai: u64 = connection.query_row(
+        "SELECT COUNT(*) FROM threads WHERE id LIKE 'blocked-%' AND model_provider = 'openai'",
+        [],
+        |row| row.get(0),
+    )?;
+    let allowed_provider: String = connection.query_row(
+        "SELECT model_provider FROM threads WHERE id = 'allowed'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(blocked_openai, 0);
+    assert_eq!(allowed_provider, "openai");
     Ok(())
 }
 
@@ -1841,11 +2004,53 @@ fn watch_prints_non_full_summary_even_when_counts_are_unchanged() {
         checked_rollouts: 0,
         prepared_rollouts: 0,
         skipped_rollouts: 0,
+        blocked_rollouts: 0,
+        blocked_thread_ids: HashSet::new(),
         rollout_journal_path: None,
         elapsed: Duration::ZERO,
     };
 
-    assert!(watch_should_print_summary(Some("openai"), &summary));
+    assert!(watch_should_print_summary(
+        Some("openai"),
+        &HashSet::new(),
+        &summary
+    ));
+}
+
+#[test]
+fn watch_suppresses_an_unchanged_paginated_block_summary() {
+    let blocked_thread_ids = HashSet::from(["blocked".to_string()]);
+    let summary = MultiReconcileSummary {
+        provider: "openai".to_string(),
+        stores: vec![StoreReconcileResult {
+            kind: StoreKind::Cli,
+            db_path: PathBuf::from("/tmp/state_5.sqlite"),
+            outcome: StoreOutcome::Updated {
+                changed_rows: 0,
+                total_rows: 1,
+                backup_path: None,
+            },
+        }],
+        changed_rollouts: 0,
+        checked_rollouts: 0,
+        prepared_rollouts: 0,
+        skipped_rollouts: 1,
+        blocked_rollouts: 1,
+        blocked_thread_ids: blocked_thread_ids.clone(),
+        rollout_journal_path: None,
+        elapsed: Duration::ZERO,
+    };
+
+    assert!(!watch_should_print_summary(
+        Some("openai"),
+        &blocked_thread_ids,
+        &summary
+    ));
+    assert!(watch_should_print_summary(
+        Some("openai"),
+        &HashSet::new(),
+        &summary
+    ));
 }
 
 #[test]
@@ -2041,5 +2246,182 @@ fn assert_rollout_times(path: &Path, expected: FileTime) -> Result<()> {
     let actual_mtime = FileTime::from_last_modification_time(&metadata);
     assert_eq!(actual_atime.unix_seconds(), expected.unix_seconds());
     assert_eq!(actual_mtime.unix_seconds(), expected.unix_seconds());
+    Ok(())
+}
+
+#[test]
+fn compressed_rollouts_round_trip_direct_and_implicit_paths() -> Result<()> {
+    for direct in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        isolate_process_sqlite_home(home)?;
+        let db = home.join("state_5.sqlite");
+        let plain = home.join("old.jsonl");
+        let archive = home.join("old.jsonl.zst");
+        let first = br#"{"type":"session_meta","payload":{"id":"1","model_provider":"before","history_mode":"paginated"}}    "#;
+        let tail = b"\r\n{\"type\":\"event_msg\"}\r\nlast line without newline";
+        let mut bytes = zstd::encode_all(first.as_slice(), 1)?;
+        bytes.extend(zstd::encode_all(tail.as_slice(), 1)?);
+        fs::write(&archive, bytes)?;
+        let stamp = FileTime::from_unix_time(1_700_000_300, 0);
+        set_file_times(&archive, stamp, stamp)?;
+        seed_sqlite(&db)?;
+        let conn = Connection::open(&db)?;
+        conn.execute(
+            "UPDATE threads SET model_provider='before', rollout_path=''",
+            [],
+        )?;
+        let indexed = if direct { &archive } else { &plain };
+        conn.execute(
+            "UPDATE threads SET rollout_path=?1 WHERE id='1'",
+            [indexed.display().to_string()],
+        )?;
+        drop(conn);
+        let result = reconcile_all_stores_with_backup(
+            home,
+            Some("after"),
+            None,
+            RolloutScope::AllRows,
+            DEFAULT_BUCKET_PADDING_BYTES,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )?;
+        assert_eq!(result.status(), ReconcileStatus::Full);
+        assert_eq!(result.changed_rollouts, 1);
+        assert!(!plain.exists());
+        let decoded = zstd::decode_all(fs::File::open(&archive)?)?;
+        assert_eq!(&decoded[first.len()..], tail);
+        let meta: serde_json::Value = serde_json::from_slice(&decoded[..first.len()])?;
+        assert_eq!(meta["payload"]["model_provider"], "after");
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::metadata(&archive)?).unix_seconds(),
+            stamp.unix_seconds()
+        );
+        let row: String = Connection::open(&db)?.query_row(
+            "SELECT model_provider FROM threads WHERE id='1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(row, "after");
+        assert!(
+            fs::read_to_string(result.rollout_journal_path.unwrap())?.contains("old.jsonl.zst")
+        );
+        assert_eq!(prepare_bucket_padding(home, None, 16)?.checked_rollouts, 1);
+        let again = reconcile_all_stores(
+            home,
+            Some("after"),
+            None,
+            RolloutScope::AllRows,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )?;
+        assert_eq!(again.changed_rollouts, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_zstd_aborts_before_plain_files_or_sqlite_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    isolate_process_sqlite_home(home)?;
+    let db = home.join("state_5.sqlite");
+    let plain = home.join("new.jsonl");
+    let archive = home.join("old.jsonl.zst");
+    let data =
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"before\"}}\n";
+    fs::write(&plain, data)?;
+    let mut broken = zstd::encode_all(
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"2\",\"model_provider\":\"before\"}}\n"
+            .as_slice(),
+        1,
+    )?;
+    let mut tail = zstd::encode_all(b"truncated second frame".as_slice(), 1)?;
+    tail.pop();
+    broken.extend(tail);
+    fs::write(&archive, &broken)?;
+    seed_sqlite(&db)?;
+    let conn = Connection::open(&db)?;
+    conn.execute(
+        "UPDATE threads SET model_provider='before', rollout_path=''",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, updated_at=20 WHERE id='1'",
+        [plain.display().to_string()],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, updated_at=10 WHERE id='2'",
+        [archive.display().to_string()],
+    )?;
+    drop(conn);
+    let err = reconcile_all_stores(
+        home,
+        Some("new"),
+        None,
+        RolloutScope::AllRows,
+        Duration::ZERO,
+        StoreFilter::All,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("old.jsonl.zst"));
+    assert_eq!(fs::read(&plain)?, data);
+    assert_eq!(fs::read(&archive)?, broken);
+    let changed: i64 = Connection::open(&db)?.query_row(
+        "SELECT COUNT(*) FROM threads WHERE model_provider <> 'before'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(changed, 0);
+    Ok(())
+}
+
+#[test]
+fn compressed_growth_respects_pagination_and_plain_siblings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    isolate_process_sqlite_home(home)?;
+    let db = home.join("state_5.sqlite");
+    let plain = home.join("rollout.jsonl");
+    let archive = plain.with_extension("jsonl.zst");
+    let body = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"a\",\"history_mode\":\"paginated\"}}\n";
+    let bytes = zstd::encode_all(body.as_slice(), 1)?;
+    fs::write(&archive, &bytes)?;
+    seed_sqlite(&db)?;
+    let conn = Connection::open(&db)?;
+    conn.execute(
+        "UPDATE threads SET model_provider='long-provider', rollout_path=''",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, model_provider='a' WHERE id='1'",
+        [archive.display().to_string()],
+    )?;
+    drop(conn);
+    let sync = || {
+        reconcile_all_stores(
+            home,
+            Some("long-provider"),
+            None,
+            RolloutScope::AllRows,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )
+    };
+    assert_eq!(sync()?.blocked_rollouts, 1);
+    let row: String = Connection::open(&db)?.query_row(
+        "SELECT model_provider FROM threads WHERE id='1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(row, "a");
+    fs::write(&plain, b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"a\"}}                    \n")?;
+    assert_eq!(sync()?.changed_rollouts, 1);
+    assert!(fs::read_to_string(plain)?.contains("long-provider"));
+    assert_eq!(fs::read(archive)?, bytes);
     Ok(())
 }

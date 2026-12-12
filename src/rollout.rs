@@ -1,3 +1,5 @@
+mod compressed;
+
 use anyhow::Context;
 use anyhow::Result;
 use filetime::FileTime;
@@ -20,6 +22,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use crate::codex_config::DEFAULT_PROVIDER;
 use crate::fs_sync::sync_dir;
@@ -33,6 +36,7 @@ use crate::stores::StoreFilter;
 use crate::stores::discover_stores;
 
 const ROLLOUT_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+const ROLLOUT_GROWTH_REWRITE_MIN_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RolloutScope {
@@ -53,6 +57,10 @@ pub(crate) struct RolloutReconcileSummary {
     pub(crate) changed_files: u64,
     pub(crate) prepared_files: u64,
     pub(crate) skipped_files: u64,
+    /// Thread IDs whose paginated rollouts require a length-changing rewrite.
+    /// Callers must leave the matching SQLite rows untouched so the rollout and
+    /// provider index cannot diverge while Codex owns byte-offset checkpoints.
+    pub(crate) blocked_thread_ids: HashSet<String>,
     pub(crate) journal_path: Option<PathBuf>,
 }
 
@@ -152,6 +160,7 @@ struct RolloutPatchOutcome {
     changed: bool,
     prepared: bool,
     skipped: bool,
+    block_sqlite: bool,
 }
 
 struct RolloutChangeJournal {
@@ -162,6 +171,7 @@ struct RolloutChangeJournal {
 #[derive(Clone, Copy)]
 enum RolloutChangeMode {
     InPlace,
+    Rewrite,
 }
 
 #[cfg(test)]
@@ -214,6 +224,7 @@ pub(crate) fn reconcile_rollouts_for_stores(
     store_db_paths: &[PathBuf],
     provider: &str,
     scope: RolloutScope,
+    known_blocked_thread_ids: &HashSet<String>,
     journal_path: Option<&Path>,
     padding_bytes: usize,
     progress: Option<RolloutProgressConfig>,
@@ -222,13 +233,27 @@ pub(crate) fn reconcile_rollouts_for_stores(
         return Ok(MultiStoreRolloutOutcome::default());
     }
     let (targets, failed_stores) = rollout_targets_for_store_paths(store_db_paths, provider, scope);
-    let summary = reconcile_rollout_metadata_files(
+    let mut cached_blocked_thread_ids = HashSet::new();
+    let targets = targets
+        .into_iter()
+        .filter(|target| {
+            if known_blocked_thread_ids.contains(&target.thread_id) {
+                cached_blocked_thread_ids.insert(target.thread_id.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut summary = reconcile_rollout_metadata_files(
         targets.as_slice(),
         provider,
         journal_path,
         padding_bytes,
         progress,
     )?;
+    summary.skipped_files += cached_blocked_thread_ids.len() as u64;
+    summary.blocked_thread_ids.extend(cached_blocked_thread_ids);
     Ok(MultiStoreRolloutOutcome {
         summary,
         failed_stores,
@@ -280,15 +305,14 @@ fn rollout_targets_for_scope(
         }
     };
     let mut statement = connection.prepare(sql)?;
-    if scope == RolloutScope::MismatchedRows {
+    let mut targets = if scope == RolloutScope::MismatchedRows {
         let rows = statement.query_map([provider], |row| {
             Ok(RolloutTarget {
                 thread_id: row.get(0)?,
                 path: PathBuf::from(row.get::<_, String>(1)?),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         let rows = statement.query_map([], |row| {
             Ok(RolloutTarget {
@@ -296,9 +320,12 @@ fn rollout_targets_for_scope(
                 path: PathBuf::from(row.get::<_, String>(1)?),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for target in &mut targets {
+        target.path = compressed::resolve(std::mem::take(&mut target.path))?;
     }
+    Ok(targets)
 }
 
 fn reconcile_rollout_metadata_files(
@@ -311,16 +338,35 @@ fn reconcile_rollout_metadata_files(
     let mut summary = RolloutReconcileSummary::default();
     let mut journal = journal_path.map(|path| RolloutChangeJournal::new(path.to_path_buf()));
     let mut progress = progress.map(|config| RolloutProgress::new(config, targets.len() as u64));
-    for target in targets {
-        if !target.path.exists() {
+    // Invalid or truncated archives must fail before a newer plain rollout is
+    // patched. Process the staged archives first, then the ordinary JSONL files.
+    let archives = targets
+        .iter()
+        .filter(|t| compressed::is_compressed(&t.path))
+        .map(|target| {
+            compressed::Plan::prepare(target, provider, padding_bytes)
+                .with_context(|| format!("failed to stage Zstd rollout {}", target.path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plain = targets
+        .iter()
+        .filter(|t| !compressed::is_compressed(&t.path));
+    let work = archives
+        .into_iter()
+        .map(|plan| (plan.target, Some(plan)))
+        .chain(plain.map(|target| (target, None)));
+    for (target, plan) in work {
+        let outcome = if let Some(plan) = plan {
+            plan.commit(provider, journal.as_mut())?
+        } else if target.path.try_exists()? {
+            rewrite_rollout_provider_first_line(target, provider, journal.as_mut(), padding_bytes)?
+        } else {
             if let Some(progress) = progress.as_mut() {
                 progress.tick(&summary);
             }
             continue;
-        }
+        };
         summary.checked_files += 1;
-        let outcome =
-            rewrite_rollout_provider_first_line(target, provider, journal.as_mut(), padding_bytes)?;
         if outcome.changed {
             summary.changed_files += 1;
         }
@@ -329,6 +375,9 @@ fn reconcile_rollout_metadata_files(
         }
         if outcome.skipped {
             summary.skipped_files += 1;
+        }
+        if outcome.block_sqlite {
+            summary.blocked_thread_ids.insert(target.thread_id.clone());
         }
         if let Some(progress) = progress.as_mut() {
             progress.tick(&summary);
@@ -362,6 +411,7 @@ fn rewrite_rollout_provider_first_line(
         });
     };
     let old_provider = session_meta_provider(&value).unwrap_or("").to_string();
+    let paginated_history = session_meta_history_is_paginated(&value);
 
     if !set_session_meta_provider(&mut value, provider) {
         return Ok(RolloutPatchOutcome::default());
@@ -393,9 +443,49 @@ fn rewrite_rollout_provider_first_line(
         });
     }
 
-    let _ = padding_bytes;
+    // Codex paginated history persists a byte offset into the rollout. Growing
+    // the first line would shift every later record while leaving that
+    // checkpoint stale. An in-place replacement above is safe because it keeps
+    // the exact byte length; a growing rewrite must be left untouched, along
+    // with the matching SQLite provider row.
+    if paginated_history {
+        return Ok(RolloutPatchOutcome {
+            skipped: true,
+            block_sqlite: true,
+            ..RolloutPatchOutcome::default()
+        });
+    }
+
+    if !rollout_is_old_enough(&original_metadata, ROLLOUT_GROWTH_REWRITE_MIN_AGE) {
+        return Ok(RolloutPatchOutcome {
+            skipped: true,
+            ..RolloutPatchOutcome::default()
+        });
+    }
+
+    let rendered_len = rendered.len();
+    let replacement_len = rendered_len + padding_bytes;
+    let mut replacement = rendered;
+    replacement.resize(replacement_len, b' ');
+    record_rollout_change(
+        journal,
+        target,
+        old_provider.as_str(),
+        provider,
+        first_line.content.len(),
+        replacement.len(),
+        RolloutChangeMode::Rewrite,
+    )?;
+    rewrite_first_line_with_replacement(
+        &target.path,
+        replacement.as_slice(),
+        first_line.newline.as_slice(),
+        &original_metadata,
+        original_times,
+    )?;
     Ok(RolloutPatchOutcome {
-        skipped: true,
+        changed: true,
+        prepared: replacement_len > rendered_len,
         ..RolloutPatchOutcome::default()
     })
 }
@@ -496,8 +586,14 @@ fn prepare_rollout_first_line_padding(
 }
 
 fn read_first_line(path: &Path) -> Result<FirstLine> {
+    if compressed::is_compressed(path) {
+        return compressed::first_line(path);
+    }
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    read_header(&mut BufReader::new(file), path)
+}
+
+fn read_header(reader: &mut impl BufRead, path: &Path) -> Result<FirstLine> {
     let mut buffer = Vec::new();
     reader
         .read_until(b'\n', &mut buffer)
@@ -555,6 +651,90 @@ fn patch_first_line_in_place(
     }
     restore_file_times(path, original_times)?;
     Ok(())
+}
+
+fn rewrite_first_line_with_replacement(
+    path: &Path,
+    replacement: &[u8],
+    newline: &[u8],
+    original_metadata: &fs::Metadata,
+    original_times: (FileTime, FileTime),
+) -> Result<()> {
+    let temp_path = rollout_temp_path(path)?;
+    let result = (|| -> Result<()> {
+        let file =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut old_first_line = Vec::new();
+        reader
+            .read_until(b'\n', &mut old_first_line)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+
+        let temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .with_context(|| format!("failed to create {}", temp_path.display()))?;
+        let mut writer = BufWriter::new(temp_file);
+        writer
+            .write_all(replacement)
+            .with_context(|| format!("failed to write {}", temp_path.display()))?;
+        writer
+            .write_all(newline)
+            .with_context(|| format!("failed to write {}", temp_path.display()))?;
+        std::io::copy(&mut reader, &mut writer)
+            .with_context(|| format!("failed to copy {}", path.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("failed to flush {}", temp_path.display()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .with_context(|| format!("fsync: {}", temp_path.display()))?;
+        drop(writer);
+
+        fs::set_permissions(&temp_path, original_metadata.permissions())
+            .with_context(|| format!("failed to set permissions on {}", temp_path.display()))?;
+        let current = fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            current.is_file()
+                && current.len() == original_metadata.len()
+                && current.modified()? == original_metadata.modified()?,
+            "rollout changed during sync: {}",
+            path.display()
+        );
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
+        restore_file_times(path, original_times)?;
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn rollout_temp_path(path: &Path) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("rollout.jsonl");
+    Ok(path.with_file_name(format!(
+        "{file_name}.threadripper.{}.tmp",
+        unix_timestamp_millis()?
+    )))
+}
+
+fn rollout_is_old_enough(metadata: &fs::Metadata, min_age: Duration) -> bool {
+    let Ok(modified_at) = metadata.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified_at)
+        .is_ok_and(|age| age >= min_age)
 }
 
 fn file_times_from_metadata(metadata: &fs::Metadata) -> (FileTime, FileTime) {
@@ -650,6 +830,7 @@ impl RolloutChangeMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::InPlace => "in_place",
+            Self::Rewrite => "rewrite",
         }
     }
 }
@@ -670,6 +851,14 @@ fn session_meta_provider(value: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+fn session_meta_history_is_paginated(value: &Value) -> bool {
+    value
+        .get("payload")
+        .and_then(|payload| payload.get("history_mode"))
+        .and_then(Value::as_str)
+        == Some("paginated")
+}
+
 fn set_session_meta_provider(value: &mut Value, provider: &str) -> bool {
     let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) else {
         return false;
@@ -686,4 +875,37 @@ fn set_session_meta_provider(value: &mut Value, provider: &str) -> bool {
         Value::String(provider.to_string()),
     );
     true
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn growing_rollout_is_preserved_when_metadata_changes_before_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.jsonl");
+        fs::write(&path, b"header\n")?;
+        let before = fs::metadata(&path)?;
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"event\n")?;
+        let result = rewrite_first_line_with_replacement(
+            &path,
+            b"new header",
+            b"\n",
+            &before,
+            file_times_from_metadata(&before),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during sync")
+        );
+        assert_eq!(fs::read(&path)?, b"header\nevent\n");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 }
