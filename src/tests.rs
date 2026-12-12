@@ -2248,3 +2248,180 @@ fn assert_rollout_times(path: &Path, expected: FileTime) -> Result<()> {
     assert_eq!(actual_mtime.unix_seconds(), expected.unix_seconds());
     Ok(())
 }
+
+#[test]
+fn compressed_rollouts_round_trip_direct_and_implicit_paths() -> Result<()> {
+    for direct in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        isolate_process_sqlite_home(home)?;
+        let db = home.join("state_5.sqlite");
+        let plain = home.join("old.jsonl");
+        let archive = home.join("old.jsonl.zst");
+        let first = br#"{"type":"session_meta","payload":{"id":"1","model_provider":"before","history_mode":"paginated"}}    "#;
+        let tail = b"\r\n{\"type\":\"event_msg\"}\r\nlast line without newline";
+        let mut bytes = zstd::encode_all(first.as_slice(), 1)?;
+        bytes.extend(zstd::encode_all(tail.as_slice(), 1)?);
+        fs::write(&archive, bytes)?;
+        let stamp = FileTime::from_unix_time(1_700_000_300, 0);
+        set_file_times(&archive, stamp, stamp)?;
+        seed_sqlite(&db)?;
+        let conn = Connection::open(&db)?;
+        conn.execute(
+            "UPDATE threads SET model_provider='before', rollout_path=''",
+            [],
+        )?;
+        let indexed = if direct { &archive } else { &plain };
+        conn.execute(
+            "UPDATE threads SET rollout_path=?1 WHERE id='1'",
+            [indexed.display().to_string()],
+        )?;
+        drop(conn);
+        let result = reconcile_all_stores_with_backup(
+            home,
+            Some("after"),
+            None,
+            RolloutScope::AllRows,
+            DEFAULT_BUCKET_PADDING_BYTES,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )?;
+        assert_eq!(result.status(), ReconcileStatus::Full);
+        assert_eq!(result.changed_rollouts, 1);
+        assert!(!plain.exists());
+        let decoded = zstd::decode_all(fs::File::open(&archive)?)?;
+        assert_eq!(&decoded[first.len()..], tail);
+        let meta: serde_json::Value = serde_json::from_slice(&decoded[..first.len()])?;
+        assert_eq!(meta["payload"]["model_provider"], "after");
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::metadata(&archive)?).unix_seconds(),
+            stamp.unix_seconds()
+        );
+        let row: String = Connection::open(&db)?.query_row(
+            "SELECT model_provider FROM threads WHERE id='1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(row, "after");
+        assert!(
+            fs::read_to_string(result.rollout_journal_path.unwrap())?.contains("old.jsonl.zst")
+        );
+        assert_eq!(prepare_bucket_padding(home, None, 16)?.checked_rollouts, 1);
+        let again = reconcile_all_stores(
+            home,
+            Some("after"),
+            None,
+            RolloutScope::AllRows,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )?;
+        assert_eq!(again.changed_rollouts, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_zstd_aborts_before_plain_files_or_sqlite_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    isolate_process_sqlite_home(home)?;
+    let db = home.join("state_5.sqlite");
+    let plain = home.join("new.jsonl");
+    let archive = home.join("old.jsonl.zst");
+    let data =
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"before\"}}\n";
+    fs::write(&plain, data)?;
+    let mut broken = zstd::encode_all(
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"2\",\"model_provider\":\"before\"}}\n"
+            .as_slice(),
+        1,
+    )?;
+    let mut tail = zstd::encode_all(b"truncated second frame".as_slice(), 1)?;
+    tail.pop();
+    broken.extend(tail);
+    fs::write(&archive, &broken)?;
+    seed_sqlite(&db)?;
+    let conn = Connection::open(&db)?;
+    conn.execute(
+        "UPDATE threads SET model_provider='before', rollout_path=''",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, updated_at=20 WHERE id='1'",
+        [plain.display().to_string()],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, updated_at=10 WHERE id='2'",
+        [archive.display().to_string()],
+    )?;
+    drop(conn);
+    let err = reconcile_all_stores(
+        home,
+        Some("new"),
+        None,
+        RolloutScope::AllRows,
+        Duration::ZERO,
+        StoreFilter::All,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("old.jsonl.zst"));
+    assert_eq!(fs::read(&plain)?, data);
+    assert_eq!(fs::read(&archive)?, broken);
+    let changed: i64 = Connection::open(&db)?.query_row(
+        "SELECT COUNT(*) FROM threads WHERE model_provider <> 'before'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(changed, 0);
+    Ok(())
+}
+
+#[test]
+fn compressed_growth_respects_pagination_and_plain_siblings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    isolate_process_sqlite_home(home)?;
+    let db = home.join("state_5.sqlite");
+    let plain = home.join("rollout.jsonl");
+    let archive = plain.with_extension("jsonl.zst");
+    let body = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"a\",\"history_mode\":\"paginated\"}}\n";
+    let bytes = zstd::encode_all(body.as_slice(), 1)?;
+    fs::write(&archive, &bytes)?;
+    seed_sqlite(&db)?;
+    let conn = Connection::open(&db)?;
+    conn.execute(
+        "UPDATE threads SET model_provider='long-provider', rollout_path=''",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE threads SET rollout_path=?1, model_provider='a' WHERE id='1'",
+        [archive.display().to_string()],
+    )?;
+    drop(conn);
+    let sync = || {
+        reconcile_all_stores(
+            home,
+            Some("long-provider"),
+            None,
+            RolloutScope::AllRows,
+            Duration::ZERO,
+            StoreFilter::All,
+            None,
+        )
+    };
+    assert_eq!(sync()?.blocked_rollouts, 1);
+    let row: String = Connection::open(&db)?.query_row(
+        "SELECT model_provider FROM threads WHERE id='1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(row, "a");
+    fs::write(&plain, b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"1\",\"model_provider\":\"a\"}}                    \n")?;
+    assert_eq!(sync()?.changed_rollouts, 1);
+    assert!(fs::read_to_string(plain)?.contains("long-provider"));
+    assert_eq!(fs::read(archive)?, bytes);
+    Ok(())
+}

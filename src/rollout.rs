@@ -1,3 +1,5 @@
+mod compressed;
+
 use anyhow::Context;
 use anyhow::Result;
 use filetime::FileTime;
@@ -303,15 +305,14 @@ fn rollout_targets_for_scope(
         }
     };
     let mut statement = connection.prepare(sql)?;
-    if scope == RolloutScope::MismatchedRows {
+    let mut targets = if scope == RolloutScope::MismatchedRows {
         let rows = statement.query_map([provider], |row| {
             Ok(RolloutTarget {
                 thread_id: row.get(0)?,
                 path: PathBuf::from(row.get::<_, String>(1)?),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         let rows = statement.query_map([], |row| {
             Ok(RolloutTarget {
@@ -319,9 +320,12 @@ fn rollout_targets_for_scope(
                 path: PathBuf::from(row.get::<_, String>(1)?),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for target in &mut targets {
+        target.path = compressed::resolve(std::mem::take(&mut target.path))?;
     }
+    Ok(targets)
 }
 
 fn reconcile_rollout_metadata_files(
@@ -334,16 +338,35 @@ fn reconcile_rollout_metadata_files(
     let mut summary = RolloutReconcileSummary::default();
     let mut journal = journal_path.map(|path| RolloutChangeJournal::new(path.to_path_buf()));
     let mut progress = progress.map(|config| RolloutProgress::new(config, targets.len() as u64));
-    for target in targets {
-        if !target.path.exists() {
+    // Invalid or truncated archives must fail before a newer plain rollout is
+    // patched. Process the staged archives first, then the ordinary JSONL files.
+    let archives = targets
+        .iter()
+        .filter(|t| compressed::is_compressed(&t.path))
+        .map(|target| {
+            compressed::Plan::prepare(target, provider, padding_bytes)
+                .with_context(|| format!("failed to stage Zstd rollout {}", target.path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plain = targets
+        .iter()
+        .filter(|t| !compressed::is_compressed(&t.path));
+    let work = archives
+        .into_iter()
+        .map(|plan| (plan.target, Some(plan)))
+        .chain(plain.map(|target| (target, None)));
+    for (target, plan) in work {
+        let outcome = if let Some(plan) = plan {
+            plan.commit(provider, journal.as_mut())?
+        } else if target.path.try_exists()? {
+            rewrite_rollout_provider_first_line(target, provider, journal.as_mut(), padding_bytes)?
+        } else {
             if let Some(progress) = progress.as_mut() {
                 progress.tick(&summary);
             }
             continue;
-        }
+        };
         summary.checked_files += 1;
-        let outcome =
-            rewrite_rollout_provider_first_line(target, provider, journal.as_mut(), padding_bytes)?;
         if outcome.changed {
             summary.changed_files += 1;
         }
@@ -563,8 +586,14 @@ fn prepare_rollout_first_line_padding(
 }
 
 fn read_first_line(path: &Path) -> Result<FirstLine> {
+    if compressed::is_compressed(path) {
+        return compressed::first_line(path);
+    }
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    read_header(&mut BufReader::new(file), path)
+}
+
+fn read_header(reader: &mut impl BufRead, path: &Path) -> Result<FirstLine> {
     let mut buffer = Vec::new();
     reader
         .read_until(b'\n', &mut buffer)
