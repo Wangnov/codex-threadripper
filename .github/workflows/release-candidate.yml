@@ -129,9 +129,16 @@ jobs:
           python-version: "3.12"
 
       - name: Install dist
-        shell: bash
+        shell: pwsh
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.30.3/cargo-dist-installer.sh | sh
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-dist.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'cargo-dist'
+          Invoke-WebRequest 'https://github.com/axodotdev/cargo-dist/releases/download/v0.30.3/cargo-dist-x86_64-pc-windows-msvc.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '8fe2d2ce1be4e6e2efe26700490b1765dff203595544bddf3e67378b72c0e228') {
+            throw 'Unexpected cargo-dist archive digest'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build Windows release archive
         shell: bash
