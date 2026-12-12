@@ -695,6 +695,14 @@ fn rewrite_first_line_with_replacement(
 
         fs::set_permissions(&temp_path, original_metadata.permissions())
             .with_context(|| format!("failed to set permissions on {}", temp_path.display()))?;
+        let current = fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            current.is_file()
+                && current.len() == original_metadata.len()
+                && current.modified()? == original_metadata.modified()?,
+            "rollout changed during sync: {}",
+            path.display()
+        );
         fs::rename(&temp_path, path)
             .with_context(|| format!("failed to replace {}", path.display()))?;
         restore_file_times(path, original_times)?;
@@ -867,4 +875,37 @@ fn set_session_meta_provider(value: &mut Value, provider: &str) -> bool {
         Value::String(provider.to_string()),
     );
     true
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn growing_rollout_is_preserved_when_metadata_changes_before_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.jsonl");
+        fs::write(&path, b"header\n")?;
+        let before = fs::metadata(&path)?;
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"event\n")?;
+        let result = rewrite_first_line_with_replacement(
+            &path,
+            b"new header",
+            b"\n",
+            &before,
+            file_times_from_metadata(&before),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during sync")
+        );
+        assert_eq!(fs::read(&path)?, b"header\nevent\n");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 }
